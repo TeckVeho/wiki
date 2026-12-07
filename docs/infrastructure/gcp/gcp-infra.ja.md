@@ -8,10 +8,11 @@
 
 1. [概要](#概要)
 2. [構成](#構成)
-3. [Cloud Run の Tier](#cloud-run-の-tier)
-4. [サービスアカウント](#サービスアカウント)
-5. [データの削除とバックアップ](#データの削除とバックアップ)
-6. [例: DriveeLink](#例-driveelink)
+3. [ネットワーキングと VPC](#ネットワーキングと-vpc)
+4. [Cloud Run の Tier](#cloud-run-の-tier)
+5. [サービスアカウント](#サービスアカウント)
+6. [データの削除とバックアップ](#データの削除とバックアップ)
+7. [例: DriveeLink](#例-driveelink)
 
 ## 概要
 
@@ -89,6 +90,107 @@ Cloud Scheduler → Cloud Run（OIDC、内部エンドポイント）
 - SQL とプライベート範囲だけに届ければよいとき、Cloud Run の egress は `PRIVATE_RANGES_ONLY`。
 - 複数環境が一つのインスタンスを共有するときは、環境ごとに SQL ユーザーを分ける。
 - 本番のバックアップは毎日取り、30 世代（30 日）残す。ポイントインタイムリカバリは任意で、バイナリログが必要。
+
+## ネットワーキングと VPC
+
+ここでは Terraform の stack `network/{env}`（サンプル [drivee-link-2](https://github.com/TeckVeho/drivee-link-2) の `modules/network`）を説明する。**Cloud SQL プライベート IP** へは **Direct VPC Egress** でつなぐ。**Serverless VPC Access connector** は使わない（connector 用 VM と不要な Compute 課金を避ける）。
+
+### Stack と apply 順
+
+| Stack | State（GCS prefix） | いつ必要か |
+|-------|---------------------|------------|
+| `live/{env}/network` | `network/{env}` | その環境用 VPC を app が作る前 |
+| `live/{env}/app` | `app/{env}` | `terraform_remote_state` で VPC 出力を読む、または VPC/subnet を override |
+
+`enable_cloud_sql = true` のとき app stack は `network_remote_state_bucket` と `network_remote_state_prefix` が必須。dev が Shared VPC hub へ `vpc_network_override` / `vpc_subnetwork_override` で直結する場合は network の remote state を省略できる。
+
+### モジュール `network` が作るもの
+
+| 要素 | 内容 |
+|------|------|
+| VPC | カスタムモード（`auto_create_subnetworks = false`）、`routing_mode = REGIONAL` |
+| connector 用 subnet | Cloud Run Direct VPC 用のリージョン subnet（`/24`）。既定名 `driveelink-connector-{env}` |
+| subnet IAM | connector subnet に `service-{PROJECT_NUMBER}@serverless-robot-prod.iam.gserviceaccount.com` へ `roles/compute.networkUser` |
+| Private Service Access（PSA） | VPC peering 用 `google_compute_global_address` と `google_service_networking_connection`（Cloud SQL プライベート IP 用 `/16`） |
+| Firewall（任意） | ingress 全拒否 priority 65534、ログ有効 — `enable_default_deny_ingress = true`（既定） |
+
+`compute.googleapis.com` と `servicenetworking.googleapis.com` は `disable_on_destroy = false` で、一環境を破棄しても他環境の API を無効にしない。
+
+**Cloud NAT:** 現行のサンプルモジュールは Cloud Router / Cloud NAT を**作らない**。Cloud Run は `egress = PRIVATE_RANGES_ONLY` のため、プライベートレンジ（SQL の PSA 含む）だけ VPC 経由。パブリックインターネットは Cloud Run の既定経路。subnet 内ワークロードがフルアウトバウンドを要する場合は [gcp-deployment-rules](../gcp-deployment-rules.md) に沿って NAT を追加する。
+
+### 命名と既定 CIDR（1 GCP プロジェクト・複数環境）
+
+VPC 既定名: `driveelink-vpc-{env}`（`network_name` で上書き可）。同一プロジェクト内で subnet と PSA は**重ねない**:
+
+| `env_suffix` | connector subnet（Direct VPC） | PSA（prefix `/16`） |
+|--------------|-------------------------------|---------------------|
+| `dev` | `10.8.0.0/24` | `10.247.0.0` |
+| `stg` | `10.9.0.0/24` | `10.248.0.0` |
+| `prod` | `10.10.0.0/24` | `10.249.0.0` |
+
+network stack の出力（app が利用）:
+
+- `network_id` / `network_self_link` — Cloud SQL の `private_network`
+- `connector_subnet_name` — Cloud Run（API / Web / migrate・queue・pdf job）の Direct VPC
+- `private_vpc_connection_id` — PSA ピアリング完了の確認
+
+### Cloud Run の VPC 接続
+
+`enable_cloud_sql = true` のとき、サービスとジョブは次を宣言する:
+
+```hcl
+vpc_access {
+  network_interfaces {
+    network    = var.network_id
+    subnetwork = var.connector_subnet_name
+  }
+  egress = "PRIVATE_RANGES_ONLY"
+}
+```
+
+`cloud_sql_instance` ボリュームとプライベートソケットとセット。サービスはインスタンスと**同じ VPC**にいる必要がある。プライベート IP は VPC をまたいで届かない（SQL 向けのピアリング経由 transit は不可）。
+
+### 三つの topology（サンプル準拠）
+
+```mermaid
+flowchart TB
+  subgraph hub["gcp-dev-sql-hub（Shared VPC ホスト）"]
+    hvpc[dev-sql-hub-vpc]
+    hsql[dev-sql-hub instance]
+    hvpc --> hsql
+  end
+
+  subgraph dx["dx-driveelink"]
+    pvpc[driveelink-vpc-prod]
+    psql[dx-driveelink-prod instance]
+    pvpc --> psql
+    cr_stg[Cloud Run stg]
+    cr_prod[Cloud Run prod]
+    cr_stg --> pvpc
+    cr_prod --> pvpc
+  end
+
+  cr_dev[Cloud Run dev] -->|Direct VPC override| hvpc
+  hub -->|サービスプロジェクト参加| dx
+```
+
+| パターン | 環境 | network の apply | app が VPC を読む先 |
+|----------|------|------------------|-------------------|
+| 環境ごと VPC | dev/stg/prod（モジュール既定） | `live/{env}/network` | `network/{env}` |
+| **stg + prod 共通 VPC** | stg, prod | **`live/prod/network` のみ**（実名 `driveelink-vpc-prod`） | stg: `network_remote_state_prefix = network/prod` |
+| **Shared VPC hub（dev SQL）** | dev | stg/prod 用ネットワークは apply しない | hub の `vpc_network_override` / `vpc_subnetwork_override` |
+
+DriveeLink の選択: **prod が** `network/prod` と共有 SQL インスタンスを所有。**stg** は `app` のみ apply し remote state は `network/prod`。**dev** は hub `gcp-dev-sql-hub` の subnet へ egress（[SQL_TOPOLOGY.md](https://github.com/TeckVeho/drivee-link-2/blob/develop/google_cloud/terraform/SQL_TOPOLOGY.md) 参照）。
+
+### 運用チェックリスト
+
+- 自プロジェクト管理の VPC では、必ず `network` を `app` より先に apply。
+- `connector_subnet` は Cloud Run・Cloud SQL と**同じリージョン**（サンプルは `asia-northeast1`）。
+- stg/prod で SQL インスタンス共有時は **prod と同じ VPC**。prod に統合済みなら独自の `network/stg` は不要（余分な VPC と private IP ずれを避ける）。
+- dev on hub: `live/dev/app` の前に hub がアプリプロジェクトを Shared VPC サービスプロジェクトとして attach 済みであること。
+- SQL インスタンス変更後は Cloud Build の `_CLOUDSQL_INSTANCE` を更新 — 古い yaml だと CI が Terraform の接続を上書きする。
+
+コード参照: [`google_cloud/terraform/modules/network`](https://github.com/TeckVeho/drivee-link-2/tree/develop/google_cloud/terraform/modules/network)、[`environments/_shared/network`](https://github.com/TeckVeho/drivee-link-2/tree/develop/google_cloud/terraform/environments/_shared/network)。
 
 ## Cloud Run の Tier
 
