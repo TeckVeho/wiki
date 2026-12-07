@@ -8,10 +8,11 @@ Tài liệu này tóm tắt kiến thức và kiến trúc triển khai ứng d�
 
 1. [Tóm tắt](#tóm-tắt)
 2. [Kiến trúc](#kiến-trúc)
-3. [Tier Cloud Run](#tier-cloud-run)
-4. [Service account](#service-account)
-5. [Dọn dữ liệu và backup](#dọn-dữ-liệu-và-backup)
-6. [Ví dụ: DriveeLink](#ví-dụ-driveelink)
+3. [Networking và VPC](#networking-và-vpc)
+4. [Tier Cloud Run](#tier-cloud-run)
+5. [Service account](#service-account)
+6. [Dọn dữ liệu và backup](#dọn-dữ-liệu-và-backup)
+7. [Ví dụ: DriveeLink](#ví-dụ-driveelink)
 
 ## Tóm tắt
 
@@ -89,6 +90,107 @@ Cloud Scheduler → Cloud Run (OIDC, đúng endpoint nội bộ)
 - Egress của Cloud Run là `PRIVATE_RANGES_ONLY` khi chỉ cần tới SQL và dải private.
 - User SQL của từng môi trường khác nhau nếu nhiều môi trường gắn một instance.
 - Backup production chạy mỗi ngày và giữ 30 bản (30 ngày). Point-in-time recovery là tùy chọn, cần binary log.
+
+## Networking và VPC
+
+Phần này mô tả stack `network/{env}` trong Terraform (module `modules/network` của dự án mẫu [drivee-link-2](https://github.com/TeckVeho/drivee-link-2)). Mục tiêu: Cloud Run nối **Cloud SQL chỉ private IP** bằng **Direct VPC Egress**, không dùng **Serverless VPC Access connector** (tránh VM connector và chi phí Compute Engine không cần thiết).
+
+### Stack và thứ tự apply
+
+| Stack | State (GCS prefix) | Khi nào cần |
+|-------|-------------------|-------------|
+| `live/{env}/network` | `network/{env}` | Trước `live/{env}/app` nếu app tạo VPC của môi trường đó |
+| `live/{env}/app` | `app/{env}` | Đọc output VPC qua `terraform_remote_state`, hoặc override VPC/subnet |
+
+App stack bắt buộc `network_remote_state_bucket` và `network_remote_state_prefix` khi `enable_cloud_sql = true`, trừ khi dev trỏ thẳng vào Shared VPC hub qua `vpc_network_override` / `vpc_subnetwork_override` (khi đó remote state network có thể bỏ qua).
+
+### Tài nguyên module `network` tạo ra
+
+| Thành phần | Mô tả |
+|------------|--------|
+| VPC | Custom mode (`auto_create_subnetworks = false`), `routing_mode = REGIONAL` |
+| Subnet connector | Một subnet regional (`/24`) cho Cloud Run Direct VPC — tên mặc định `driveelink-connector-{env}` |
+| IAM subnet | `roles/compute.networkUser` cho `service-{PROJECT_NUMBER}@serverless-robot-prod.iam.gserviceaccount.com` trên subnet connector |
+| Private Service Access (PSA) | `google_compute_global_address` (VPC peering) + `google_service_networking_connection` tới `servicenetworking.googleapis.com` — dải `/16` cho private IP Cloud SQL |
+| Firewall (tùy chọn) | Rule ingress deny-all priority 65534, bật log — `enable_default_deny_ingress = true` (mặc định) |
+
+Module bật `compute.googleapis.com` và `servicenetworking.googleapis.com` với `disable_on_destroy = false` để xóa một môi trường không tắt API cho môi trường khác trong cùng project.
+
+**Cloud NAT:** module mẫu hiện **không** tạo Cloud Router / Cloud NAT. Cloud Run dùng `egress = PRIVATE_RANGES_ONLY`: chỉ lưu lượng tới dải private (gồm PSA của SQL) đi qua VPC; truy cập internet công khai (API bên ngoài, v.v.) vẫn đi đường mặc định của Cloud Run. Nếu sau này có workload trong subnet cần outbound internet đầy đủ, bổ sung NAT theo [gcp-deployment-rules](../gcp-deployment-rules.md) (Custom VPC + Cloud NAT).
+
+### Đặt tên và CIDR mặc định (một GCP project, nhiều môi trường)
+
+Tên VPC mặc định: `driveelink-vpc-{env}` (có thể override `network_name` trong tfvars). Subnet và dải PSA **không được trùng** giữa các VPC trong cùng project:
+
+| `env_suffix` | Subnet connector (Direct VPC) | PSA (prefix `/16`) |
+|--------------|-------------------------------|---------------------|
+| `dev` | `10.8.0.0/24` | `10.247.0.0` |
+| `stg` | `10.9.0.0/24` | `10.248.0.0` |
+| `prod` | `10.10.0.0/24` | `10.249.0.0` |
+
+Output stack network app stack dùng:
+
+- `network_id` / `network_self_link` — gắn Cloud SQL `private_network`
+- `connector_subnet_name` — Direct VPC trên Cloud Run (API, web, migrate/queue/pdf job)
+- `private_vpc_connection_id` — xác nhận PSA đã peer
+
+### Cloud Run gắn VPC
+
+Khi `enable_cloud_sql = true`, service và job khai báo:
+
+```hcl
+vpc_access {
+  network_interfaces {
+    network    = var.network_id
+    subnetwork = var.connector_subnet_name
+  }
+  egress = "PRIVATE_RANGES_ONLY"
+}
+```
+
+Kèm volume `cloud_sql_instance` và socket private — service phải nằm **cùng VPC** với private IP của instance. Private IP **không** đi xuyên VPC (không peering transit cho SQL consumer).
+
+### Ba kiểu topology (theo dự án mẫu)
+
+```mermaid
+flowchart TB
+  subgraph hub["gcp-dev-sql-hub (Shared VPC host)"]
+    hvpc[dev-sql-hub-vpc]
+    hsql[dev-sql-hub instance]
+    hvpc --> hsql
+  end
+
+  subgraph dx["dx-driveelink"]
+    pvpc[driveelink-vpc-prod]
+    psql[dx-driveelink-prod instance]
+    pvpc --> psql
+    cr_stg[Cloud Run stg]
+    cr_prod[Cloud Run prod]
+    cr_stg --> pvpc
+    cr_prod --> pvpc
+  end
+
+  cr_dev[Cloud Run dev] -->|Direct VPC override| hvpc
+  hub -->|service project attach| dx
+```
+
+| Kiểu | Môi trường | Apply network | App đọc VPC từ |
+|------|------------|---------------|----------------|
+| VPC riêng từng env | dev/stg/prod (mặc định module) | `live/{env}/network` | `network/{env}` |
+| **Một VPC cho stg + prod** | stg, prod | Chỉ **`live/prod/network`** (tên thực tế `driveelink-vpc-prod`) | stg: `network_remote_state_prefix = network/prod` |
+| **Shared VPC hub (dev SQL)** | dev | Không dùng VPC app project cho SQL | `vpc_network_override` = hub VPC, `vpc_subnetwork_override` = hub subnet |
+
+DriveeLink chọn: **prod sở hữu** `network/prod` và instance SQL chung; **stg** chỉ apply `app`, trỏ remote state `network/prod`; **dev** không apply mạng stg/prod, egress vào subnet hub `gcp-dev-sql-hub` (xem [SQL_TOPOLOGY.md](https://github.com/TeckVeho/drivee-link-2/blob/develop/google_cloud/terraform/SQL_TOPOLOGY.md)).
+
+### Checklist vận hành
+
+- Apply `network` trước `app` cho mọi VPC do project tự quản lý.
+- `connector_subnet` cùng **region** với Cloud Run và Cloud SQL (`asia-northeast1` trong mẫu).
+- Stg/prod dùng chung instance SQL thì **cùng VPC prod**; không apply `network/stg` riêng nếu đã gộp vào prod (tránh VPC thừa và lệch private IP).
+- Dev trên hub: hub đã attach project ứng dụng làm service project Shared VPC **trước** `live/dev/app`.
+- Sau khi đổi instance SQL, cập nhật `_CLOUDSQL_INSTANCE` trong Cloud Build — CI có thể ghi đè attachment Terraform nếu yaml cũ.
+
+Tham chiếu code mẫu: [`google_cloud/terraform/modules/network`](https://github.com/TeckVeho/drivee-link-2/tree/develop/google_cloud/terraform/modules/network), [`environments/_shared/network`](https://github.com/TeckVeho/drivee-link-2/tree/develop/google_cloud/terraform/environments/_shared/network).
 
 ## Tier Cloud Run
 
